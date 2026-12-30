@@ -421,10 +421,10 @@
       </div>
     </div>
     <div class="status-strip">
-      <span class="pill ok tabular" id="badge-version">v4.0.0-nala.6.6.6</span>
+      <span class="pill ok tabular" id="badge-version">v4.1.0-nala.6.6.6</span>
       <span class="pill ok">Safe Rust · #![forbid(unsafe_code)]</span>
       <span class="pill amber" id="badge-hw">Probing HAL...</span>
-      <span class="pill">sHeriFF Zero-PII Gate</span>
+      <span class="pill">Upstream v4.0.1+ Sync · sHeriFF Zero-PII</span>
     </div>
   </header>
 
@@ -536,7 +536,8 @@
 
         <div class="btn-row" style="margin-top: 14px;">
           <button class="btn btn-primary" id="btn-run-bench">Live Pure-Rust Hardware Benchmark starten</button>
-          <span class="card-meta tabular" id="bench-status">Bereit (NF4 / INT8 / MXFP4 / Chunked CE)</span>
+          <button class="btn" id="btn-verify-claims">Verify Claims (#295 · SHA-256)</button>
+          <span class="card-meta tabular" id="bench-status">Bereit (NF4 / INT8 / MXFP4 / Chunked CE / PR #405–#436)</span>
         </div>
 
         <div class="kpi-grid" style="margin-top: 12px;">
@@ -700,6 +701,22 @@ Nutze die Resourcen von NALA und bringe ihr auch alles bei, trainiere sie so, da
       document.getElementById('bench-status').textContent = `Verifiziert · NF4 Ratio ${b.nf4_compression_ratio}x · CE Loss ${b.chunked_ce_loss}`;
     }
 
+    async function runVerifyClaims() {
+      document.getElementById('bench-status').textContent = 'Prüfe PR #410/#412/#432/#433/#434/#350/#405...';
+      const rep = await api('/api/verify-claims');
+      const b = rep.hardware_benchmark || {};
+      if (b.nf4_131k_quantize_ms !== undefined) {
+        document.getElementById('b-nf4q').textContent = `${b.nf4_131k_quantize_ms} ms`;
+        document.getElementById('b-nf4dq').textContent = `${b.nf4_131k_dequantize_ms} ms`;
+        document.getElementById('b-mx').textContent = `${b.mxfp4_gemv_512x256_per_iter_ms} ms`;
+        document.getElementById('b-ce').textContent = `${b.chunked_ce_fwd_bwd_ms} ms`;
+      }
+      const sig = (rep.attestation_sha256 || '').slice(0, 12);
+      document.getElementById('bench-status').textContent = rep.all_claims_verified
+        ? `5/5 Claims VERIFIZIERT (${rep.elapsed_ms} ms · Cache-Hits=${rep.expert_cache_hits_pass2} · SHA256:${sig})`
+        : 'WARNUNG: Mindestens ein Claim-Check fehlgeschlagen';
+    }
+
     function openConfirmModal(proposalId) {
       pendingProposalId = proposalId;
       document.getElementById('modal-proposal-id').textContent = proposalId;
@@ -781,6 +798,7 @@ Nutze die Resourcen von NALA und bringe ihr auch alles bei, trainiere sie so, da
       ['model-select', 'comp-select', 'vram-input', 'prefetch-select', 'lora-rank', 'lora-seq', 'lora-chunk']
         .forEach(id => document.getElementById(id).addEventListener('change', refreshPlan));
       document.getElementById('btn-run-bench').addEventListener('click', runLiveBench);
+      document.getElementById('btn-verify-claims').addEventListener('click', runVerifyClaims);
       document.getElementById('btn-modal-cancel').addEventListener('click', closeConfirmModal);
       document.getElementById('btn-modal-execute').addEventListener('click', executeConfirmed);
       document.getElementById('btn-copy-prompt').addEventListener('click', () => {

@@ -403,11 +403,39 @@ impl LoRALinearAdapter {
     }
 }
 
-/// Exact SFT training record (parity with `airllm/lora_data.py`).
+/// Exact SFT training record (parity with `airllm/lora_data.py` + Upstream PR #433
+/// exact byte-offset boundary so tokenizers with leading-space merges NEVER mask the
+/// first answer token).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SftRecord {
     pub text: String,
     pub mask_prefix: Option<String>,
+    pub answer_start_byte: usize,
+}
+
+impl SftRecord {
+    pub fn with_mask(text: String, mask_prefix: Option<String>) -> Self {
+        let answer_start_byte = mask_prefix.as_ref().map(|p| p.len()).unwrap_or(0);
+        Self {
+            text,
+            mask_prefix,
+            answer_start_byte,
+        }
+    }
+}
+
+/// Upstream PR #433 fix: Given full-sequence token byte spans `(start, end)`, return `true`
+/// for tokens that should be masked (`-100`). Any token whose span overlaps `answer_start_byte`
+/// (e.g., `" Hello"` where `" "` belonged to `"assistant: "`) is preserved in the loss!
+pub fn compute_sft_mask_flags(token_byte_spans: &[(usize, usize)], record: &SftRecord) -> Vec<bool> {
+    let boundary = record.answer_start_byte;
+    if boundary == 0 {
+        return vec![false; token_byte_spans.len()];
+    }
+    token_byte_spans
+        .iter()
+        .map(|&(_start, end)| end <= boundary)
+        .collect()
 }
 
 pub fn record_from_json(val: &JsonValue) -> Result<SftRecord, String> {
@@ -416,10 +444,7 @@ pub fn record_from_json(val: &JsonValue) -> Result<SftRecord, String> {
         if trimmed.is_empty() {
             return Err("empty string example".to_string());
         }
-        return Ok(SftRecord {
-            text: trimmed.to_string(),
-            mask_prefix: None,
-        });
+        return Ok(SftRecord::with_mask(trimmed.to_string(), None));
     }
     let obj = val
         .as_object()
@@ -427,10 +452,7 @@ pub fn record_from_json(val: &JsonValue) -> Result<SftRecord, String> {
 
     if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
         if !t.is_empty() {
-            return Ok(SftRecord {
-                text: t.to_string(),
-                mask_prefix: None,
-            });
+            return Ok(SftRecord::with_mask(t.to_string(), None));
         }
     }
 
@@ -456,25 +478,24 @@ pub fn record_from_json(val: &JsonValue) -> Result<SftRecord, String> {
             prefix_parts.push(extra.trim());
         }
         let prefix = prefix_parts.join("\n");
-        let text = if !prefix.is_empty() && !completion.is_empty() {
+        let (text, full_prefix) = if !prefix.is_empty() && !completion.is_empty() {
             let sep = if prefix.ends_with('\n') || prefix.ends_with(' ') {
                 ""
             } else {
                 "\n"
             };
-            format!("{prefix}{sep}{completion}")
+            // PR #433: include separator in masked prefix so inserted newline isn't trained as answer
+            let fp = format!("{prefix}{sep}");
+            (format!("{fp}{completion}"), Some(fp))
         } else if !prefix.is_empty() {
-            prefix.clone()
+            (prefix.clone(), Some(prefix))
         } else {
-            completion.to_string()
+            (completion.to_string(), None)
         };
         if text.trim().is_empty() {
             return Err("prompt/completion example is empty".to_string());
         }
-        return Ok(SftRecord {
-            text,
-            mask_prefix: if prefix.is_empty() { None } else { Some(prefix) },
-        });
+        return Ok(SftRecord::with_mask(text, full_prefix));
     }
 
     if let Some(msgs) = obj.get("messages").and_then(|v| v.as_array()) {
@@ -510,7 +531,7 @@ pub fn record_from_json(val: &JsonValue) -> Result<SftRecord, String> {
                 None
             }
         });
-        return Ok(SftRecord { text, mask_prefix });
+        return Ok(SftRecord::with_mask(text, mask_prefix));
     }
 
     Err("each example needs `text`, `prompt`/`completion`, `instruction`/`output`, or `messages`".to_string())
@@ -531,10 +552,7 @@ pub fn load_sft_records(path: &Path) -> Result<Vec<SftRecord>, String> {
         for block in raw.split("\n\n") {
             let b = block.trim();
             if !b.is_empty() {
-                records.push(SftRecord {
-                    text: b.to_string(),
-                    mask_prefix: None,
-                });
+                records.push(SftRecord::with_mask(b.to_string(), None));
             }
         }
     } else if ext == "json" {
@@ -765,14 +783,19 @@ mod tests {
         let j1 = parse_json(r#"{"prompt":"Question?","completion":"Answer."}"#).unwrap();
         let r1 = record_from_json(&j1).unwrap();
         assert_eq!(r1.text, "Question?\nAnswer.");
-        assert_eq!(r1.mask_prefix.as_deref(), Some("Question?"));
+        assert_eq!(r1.mask_prefix.as_deref(), Some("Question?\n"));
 
         let j2 = parse_json(
-            r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}"#,
+            r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello world!"}]}"#,
         )
         .unwrap();
         let r2 = record_from_json(&j2).unwrap();
-        assert_eq!(r2.text, "user: Hi\nassistant: Hello");
+        assert_eq!(r2.text, "user: Hi\nassistant: Hello world!");
         assert_eq!(r2.mask_prefix.as_deref(), Some("user: Hi\nassistant: "));
+
+        // PR #433: token spanning " Hello" (bytes 19..25 across boundary 20) MUST NOT be masked!
+        let spans = vec![(0, 9), (9, 19), (19, 25), (25, 32)];
+        let masked = compute_sft_mask_flags(&spans, &r2);
+        assert_eq!(masked, vec![true, true, false, false]);
     }
 }

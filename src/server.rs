@@ -4,7 +4,7 @@
 //! and embedded offline AAA Precision Cockpit (`assets/cockpit.html`).
 
 use crate::VERSION;
-use crate::bench::run_full_benchmark;
+use crate::bench::{run_full_benchmark, run_reproducible_claim_verification};
 use crate::catalog::{find_preset, frontier_presets, preset_to_json};
 use crate::dream_rsi::{compile_ide_prompt, dream_evolution_proposals, execute_2click_proposal};
 use crate::hal::{CompressionMode, HardwareProfile, build_streaming_plan};
@@ -225,6 +225,20 @@ fn handle_connection(sock: &mut TcpStream, project_dir: &PathBuf) {
         ("GET", "/api/bench") | ("POST", "/api/bench") => {
             let json = run_full_benchmark().to_json_string();
             let _ = write_response(sock, 200, "OK", "application/json; charset=utf-8", json.as_bytes());
+        }
+        ("GET", "/api/verify-claims") | ("POST", "/api/verify-claims") => {
+            match run_reproducible_claim_verification() {
+                Ok(val) => {
+                    let json = val.to_json_string();
+                    let _ = write_response(sock, 200, "OK", "application/json; charset=utf-8", json.as_bytes());
+                }
+                Err(e) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("error".to_string(), JsonValue::String(e));
+                    let json = JsonValue::Object(m).to_json_string();
+                    let _ = write_response(sock, 500, "Internal Server Error", "application/json; charset=utf-8", json.as_bytes());
+                }
+            }
         }
         ("GET", "/api/dream/proposals") => {
             let arr = JsonValue::Array(

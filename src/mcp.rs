@@ -1,7 +1,7 @@
 //! Native JSON-RPC 2.0 MCP Server (stdio & HTTP /mcp) exposing 12 NALA-airllm-rs Tools.
 //! Enables seamless composition inside NALA-OS, Antigravity, Codex, ZCode, and OpenCode.
 
-use crate::bench::run_full_benchmark;
+use crate::bench::{run_full_benchmark, run_reproducible_claim_verification};
 use crate::catalog::{LayerNamesDict, ModelConfigSummary, find_preset, frontier_presets, preset_to_json};
 use crate::dream_rsi::{
     compile_ide_prompt, create_ncsp_snapshot, dream_evolution_proposals, execute_2click_proposal,
@@ -31,6 +31,7 @@ pub fn tool_definitions() -> JsonValue {
         ("airllm_dream_apply_2click", "Execute a Dream/RSI proposal through the mandatory 2-Click confirmation gate (creates NCSP SHA-256 snapshot + rollback.sh)."),
         ("airllm_compile_ide_prompt", "Compile a ready-to-paste Codex, Antigravity, ZCode, or OpenCode prompt ending with the mandatory verbatim TheStandart footer."),
         ("airllm_ncsp_snapshot", "Create an atomic NCSP v2.5 SHA-256 snapshot and rollback.sh for the workspace."),
+        ("airllm_verify_claims", "Run the reproducible end-to-end verification harness (PR #410, #412, #432, #433, #434, #350, #405, #295) with SHA-256 attestation."),
     ];
 
     let arr: Vec<JsonValue> = specs
@@ -258,7 +259,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<JsonValue, Stri
             Ok(JsonValue::Object(m))
         }
         "airllm_ncsp_snapshot" => {
-            let tag = arg_str("tag", "mcp_manual");
+            let tag = arg_str("tag", "manual");
             let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
             let snap = create_ncsp_snapshot(&cwd, &tag)?;
             let mut m = BTreeMap::new();
@@ -269,6 +270,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonValue>) -> Result<JsonValue, Stri
             );
             Ok(JsonValue::Object(m))
         }
+        "airllm_verify_claims" => run_reproducible_claim_verification(),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -313,10 +315,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_lists_12_tools_and_executes_plan() {
+    fn mcp_lists_13_tools_and_executes_plan() {
         let list_raw = handle_mcp_request(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-            "4.0.0-nala.6.6.6",
+            "4.1.0-nala.6.6.6",
         );
         let parsed = parse_json(&list_raw).unwrap();
         let tools = parsed
@@ -324,12 +326,18 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .and_then(|t| t.as_array())
             .unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
 
         let call_raw = handle_mcp_request(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"airllm_plan_vram","arguments":{"model":"kimi-k3-2.8t","vram_gb":4.0}}}"#,
-            "4.0.0-nala.6.6.6",
+            "4.1.0-nala.6.6.6",
         );
         assert!(call_raw.contains("kimi-k3-2.8t"));
+
+        let verify_raw = handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"airllm_verify_claims","arguments":{}}}"#,
+            "4.1.0-nala.6.6.6",
+        );
+        assert!(verify_raw.contains("all_claims_verified"));
     }
 }

@@ -319,14 +319,35 @@ pub fn parse_ngram_shard_key(key: &str) -> Option<(&str, usize)> {
 }
 
 /// Extract shard ordinal from Hugging Face shard names like `model-00003-of-00064.safetensors`.
-fn shard_ordinal(filename: &str) -> i64 {
-    let parts: Vec<&str> = filename.split('-').collect();
-    if parts.len() > 1 {
-        if let Ok(n) = parts[1].parse::<i64>() {
-            return n;
-        }
+/// Safely ignores auxiliary non-numbered files such as `tensors/native-QB.safetensors` (Upstream PR #434).
+pub fn parse_shard_ordinal(filename: &str) -> Option<u64> {
+    let base = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let mut parts = base.split('-');
+    let _prefix = parts.next()?;
+    let ordinal = parts.next()?;
+    if !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit()) {
+        ordinal.parse::<u64>().ok()
+    } else {
+        None
     }
-    -1
+}
+
+fn shard_ordinal(filename: &str) -> i64 {
+    parse_shard_ordinal(filename).map(|n| n as i64).unwrap_or(-1)
+}
+
+/// Accurate disk-space estimator for layer-split checkpoints (Upstream PR #412 fix:
+/// multiplies by 0.2813 for 4-bit NF4 instead of dividing!).
+pub fn estimate_split_disk_bytes(checkpoint_bytes: u64, compression: CompressionMode) -> u64 {
+    match compression {
+        CompressionMode::Nf4 => ((checkpoint_bytes as f64) * 0.2813).ceil() as u64,
+        CompressionMode::Int8 => checkpoint_bytes / 2,
+        CompressionMode::Mxfp4 => ((checkpoint_bytes as f64) * 0.27).ceil() as u64,
+        CompressionMode::None => checkpoint_bytes,
+    }
 }
 
 /// Discover `cpu_resident` + `cpu_resident_marker` prefixes from checkpoint index keys.
@@ -349,6 +370,9 @@ pub fn cpu_resident_module_names(
 }
 
 /// Compress a layer's state dict into NF4 (`4bit`) or INT8 (`8bit`) safetensors representation.
+/// Upstream PR #410 fix: strictly quantizes ONLY weight matrices (`shape.len() >= 2`).
+/// 1D tensors (RMSNorm weights, biases, per-layer scalars) are ALWAYS preserved verbatim so
+/// models like Gemma 4 never suffer norm corruption.
 pub fn compress_layer_tensors(
     tensors: BTreeMap<String, RawTensor>,
     compression: CompressionMode,
@@ -358,7 +382,11 @@ pub fn compress_layer_tensors(
     }
     let mut out = BTreeMap::new();
     for (k, t) in tensors {
-        if should_load_verbatim(&k, &t.dtype) || t.shape.iter().copied().product::<usize>() < 64 {
+        let is_matrix = t.shape.len() >= 2;
+        if !is_matrix
+            || should_load_verbatim(&k, &t.dtype)
+            || t.shape.iter().copied().product::<usize>() < 64
+        {
             out.insert(k, t);
             continue;
         }
@@ -932,6 +960,73 @@ mod tests {
         assert_eq!(cols, 8);
         assert_eq!(rows[0], 0.0);
         assert_eq!(rows[8], 40.0); // row 5 * 8 cols = 40.0
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr410_412_434_436_upstream_bug_killers() {
+        // PR #412: 4-bit disk estimation multiplies by 0.2813 (never divides!)
+        let ckpt_52gb: u64 = 52 * 1024 * 1024 * 1024;
+        let est_4bit = estimate_split_disk_bytes(ckpt_52gb, CompressionMode::Nf4);
+        assert!(est_4bit < 16 * 1024 * 1024 * 1024 && est_4bit > 14 * 1024 * 1024 * 1024);
+
+        // PR #434: auxiliary non-numeric checkpoint filenames never crash
+        assert_eq!(parse_shard_ordinal("tensors/native-QB.safetensors"), None);
+        assert_eq!(parse_shard_ordinal("model-00003-of-00064.safetensors"), Some(3));
+
+        // PR #410: 1D RMSNorm weights stay uncompressed F32 while 2D weight matrices quantize to NF4
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            "model.language_model.layers.0.input_layernorm.weight".to_string(),
+            RawTensor::from_f32(vec![128], &vec![1.0f32; 128]),
+        );
+        raw.insert(
+            "model.language_model.layers.0.self_attn.q_proj.weight".to_string(),
+            RawTensor::from_f32(vec![16, 16], &vec![0.25f32; 256]),
+        );
+        let compressed = compress_layer_tensors(raw, CompressionMode::Nf4).unwrap();
+        assert_eq!(
+            compressed["model.language_model.layers.0.input_layernorm.weight"].dtype,
+            "F32"
+        );
+        assert!(!compressed.contains_key("model.language_model.layers.0.input_layernorm.weight.4bit.absmax"));
+        assert!(compressed.contains_key("model.language_model.layers.0.self_attn.q_proj.weight.4bit.absmax"));
+
+        // PR #436: splitting around a passthrough-linked shard never drops tensors from earlier shards
+        let dir = temp_test_dir("pr436_passthrough");
+        let mut s1 = BTreeMap::new();
+        s1.insert("model.layers.1.self_attn.q_proj.weight".to_string(), RawTensor::from_f32(vec![4, 4], &vec![1.0; 16]));
+        write_safetensors(&dir.join("model-00001-of-00003.safetensors"), &s1, &BTreeMap::new()).unwrap();
+
+        let mut s2 = BTreeMap::new();
+        s2.insert("model.layers.0.self_attn.q_proj.weight".to_string(), RawTensor::from_f32(vec![4, 4], &vec![2.0; 16]));
+        write_safetensors(&dir.join("model-00002-of-00003.safetensors"), &s2, &BTreeMap::new()).unwrap();
+
+        let mut s3 = BTreeMap::new();
+        s3.insert("model.layers.1.self_attn.k_proj.weight".to_string(), RawTensor::from_f32(vec![4, 4], &vec![3.0; 16]));
+        s3.insert("model.embed_tokens.weight".to_string(), RawTensor::from_f32(vec![8, 4], &vec![0.5; 32]));
+        s3.insert("model.norm.weight".to_string(), RawTensor::from_f32(vec![4], &vec![1.0; 4]));
+        write_safetensors(&dir.join("model-00003-of-00003.safetensors"), &s3, &BTreeMap::new()).unwrap();
+
+        let idx_json = r#"{
+            "weight_map": {
+                "model.layers.1.self_attn.q_proj.weight": "model-00001-of-00003.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "model-00002-of-00003.safetensors",
+                "model.layers.1.self_attn.k_proj.weight": "model-00003-of-00003.safetensors",
+                "model.embed_tokens.weight": "model-00003-of-00003.safetensors",
+                "model.norm.weight": "model-00003-of-00003.safetensors"
+            }
+        }"#;
+        fs::write(dir.join("model.safetensors.index.json"), idx_json).unwrap();
+
+        let ldict = LayerNamesDict::for_architecture("LlamaForCausalLM");
+        let rep = split_safetensors_checkpoint(&dir, None, &ldict, CompressionMode::None, false).unwrap();
+        assert_eq!(rep.passthrough_hardlinked, 1);
+
+        let l1_hdr = read_safetensors_header(&rep.output_dir.join("model.layers.1.safetensors")).unwrap();
+        assert!(l1_hdr.tensors.contains_key("model.layers.1.self_attn.q_proj.weight"));
+        assert!(l1_hdr.tensors.contains_key("model.layers.1.self_attn.k_proj.weight"));
 
         let _ = fs::remove_dir_all(&dir);
     }

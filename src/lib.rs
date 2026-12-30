@@ -13,7 +13,7 @@ const fn trim_version(s: &'static str) -> &'static str {
     }
     match std::str::from_utf8(bytes.split_at(end).0) {
         Ok(v) => v,
-        Err(_) => "4.0.0-nala.6.6.6",
+        Err(_) => "4.1.0-nala.6.6.6",
     }
 }
 

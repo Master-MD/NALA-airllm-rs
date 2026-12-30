@@ -136,6 +136,41 @@ impl LayerNamesDict {
                 drop_prefixes: vec!["mtp.".to_string()],
                 int64_scatter_guard: true,
             },
+            "Gemma4ForConditionalGeneration" | "Gemma3ForConditionalGeneration" => Self {
+                architecture: arch.to_string(),
+                model_class: "AirLLMGemma4".to_string(),
+                embed: "model.language_model.embed_tokens".to_string(),
+                layer_prefix: "model.language_model.layers".to_string(),
+                norm: "model.language_model.norm".to_string(),
+                lm_head: "lm_head".to_string(),
+                rotary_pos_emb: None,
+                expert_prefix: Some("experts".to_string()),
+                resident: vec![
+                    "model.vision_tower".to_string(),
+                    "model.audio_tower".to_string(),
+                    "model.embed_vision".to_string(),
+                    "model.multi_modal_projector".to_string(),
+                ],
+                cpu_resident: vec![],
+                cpu_resident_marker: None,
+                drop_prefixes: vec![],
+                int64_scatter_guard: false,
+            },
+            "PhiMoEForCausalLM" => Self {
+                architecture: arch.to_string(),
+                model_class: "AirLLMPhiMoE".to_string(),
+                embed: "model.embed_tokens".to_string(),
+                layer_prefix: "model.layers".to_string(),
+                norm: "model.norm".to_string(),
+                lm_head: "lm_head".to_string(),
+                rotary_pos_emb: None,
+                expert_prefix: Some("block_sparse_moe.experts".to_string()),
+                resident: vec![],
+                cpu_resident: vec![],
+                cpu_resident_marker: None,
+                drop_prefixes: vec![],
+                int64_scatter_guard: false,
+            },
             "MixtralForCausalLM" => Self {
                 architecture: arch.to_string(),
                 model_class: "AirLLMMixtral".to_string(),
@@ -527,6 +562,69 @@ pub fn frontier_presets() -> Vec<ModelPreset> {
             notes: "Vision tower resident for VLM inference; text-only streamed LoRA trains in ~2.0GB VRAM via Chunked Linear CE.",
         },
         ModelPreset {
+            id: "gemma-4-26b-a4b",
+            display_name: "Gemma 4 26B-A4B MoE (Multimodal)",
+            architecture: "Gemma4ForConditionalGeneration",
+            total_params_b: 26.0,
+            active_params_b: 4.0,
+            num_layers: 30,
+            hidden_size: 2816,
+            vocab_size: 262144,
+            num_experts: 128,
+            routed_experts: 8,
+            native_dtype: "bfloat16",
+            single_layer_gb: 0.72,
+            peak_vram_gb: 2.95,
+            ple_mmap_host_gb: 0.0,
+            disk_checkpoint_gb: 52.0,
+            lora_trainable: true,
+            lora_peak_vram_gb: 3.4,
+            per_expert_streaming: true,
+            notes: "PR #432 nested decoder + PR #410 2D-only NF4/INT8 guard preserves 1D RMSNorm weights (fixes Gemma 4 gibberish); fixed-slot expert cache ready.",
+        },
+        ModelPreset {
+            id: "gemma-4-31b-it",
+            display_name: "Gemma 4 31B Dense Multimodal",
+            architecture: "Gemma4ForConditionalGeneration",
+            total_params_b: 31.0,
+            active_params_b: 31.0,
+            num_layers: 60,
+            hidden_size: 5376,
+            vocab_size: 262144,
+            num_experts: 0,
+            routed_experts: 0,
+            native_dtype: "bfloat16",
+            single_layer_gb: 1.02,
+            peak_vram_gb: 2.65,
+            ple_mmap_host_gb: 0.0,
+            disk_checkpoint_gb: 62.0,
+            lora_trainable: true,
+            lora_peak_vram_gb: 3.6,
+            per_expert_streaming: false,
+            notes: "Nested model.language_model decoder + resident vision/audio towers; 2D-only 4-bit NF4 compression runs cleanly under 4GB VRAM.",
+        },
+        ModelPreset {
+            id: "phi-moe-42b",
+            display_name: "Phi-3.5-MoE 42B (16x3.8B Fixed-Slot)",
+            architecture: "PhiMoEForCausalLM",
+            total_params_b: 41.9,
+            active_params_b: 6.6,
+            num_layers: 32,
+            hidden_size: 4096,
+            vocab_size: 32064,
+            num_experts: 16,
+            routed_experts: 2,
+            native_dtype: "bfloat16",
+            single_layer_gb: 0.65,
+            peak_vram_gb: 2.35,
+            ple_mmap_host_gb: 0.0,
+            disk_checkpoint_gb: 84.0,
+            lora_trainable: true,
+            lora_peak_vram_gb: 3.2,
+            per_expert_streaming: true,
+            notes: "PR #350 Fixed-Slot LRU Expert Streaming keeps hot experts resident without re-seeking NVMe.",
+        },
+        ModelPreset {
             id: "chatglm3-6b",
             display_name: "ChatGLM3 6B",
             architecture: "ChatGLMForConditionalGeneration",
@@ -616,6 +714,15 @@ mod tests {
 
         let glm = LayerNamesDict::for_architecture("ChatGLMForConditionalGeneration");
         assert_eq!(glm.rotary_pos_emb.as_deref(), Some("transformer.rotary_pos_emb"));
+
+        let g4 = LayerNamesDict::for_architecture("Gemma4ForConditionalGeneration");
+        assert_eq!(g4.model_class, "AirLLMGemma4");
+        assert_eq!(g4.layer_prefix, "model.language_model.layers");
+        assert!(g4.resident.iter().any(|r| r == "model.vision_tower"));
+
+        let phimoe = LayerNamesDict::for_architecture("PhiMoEForCausalLM");
+        assert_eq!(phimoe.model_class, "AirLLMPhiMoE");
+        assert_eq!(phimoe.expert_prefix.as_deref(), Some("block_sparse_moe.experts"));
     }
 
     #[test]

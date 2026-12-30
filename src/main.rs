@@ -4,7 +4,7 @@
 //! 100% Pure Safe Rust (Edition 2024, 0 External Crates, Zero-Python, Zero-Telemetry).
 
 use nala_airllm_rs::VERSION;
-use nala_airllm_rs::bench::run_full_benchmark;
+use nala_airllm_rs::bench::{run_full_benchmark, run_reproducible_claim_verification};
 use nala_airllm_rs::catalog::{LayerNamesDict, ModelConfigSummary, find_preset, frontier_presets, preset_to_json};
 use nala_airllm_rs::dream_rsi::{
     compile_ide_prompt, create_ncsp_snapshot, dream_evolution_proposals, execute_2click_proposal,
@@ -18,7 +18,7 @@ use nala_airllm_rs::safetensors::{
 };
 use nala_airllm_rs::security::{audit_directory_zero_pii, validate_checkpoint_path};
 use nala_airllm_rs::server::run_http_server;
-use nala_airllm_rs::streamer::run_streamed_forward;
+use nala_airllm_rs::streamer::{FixedSlotExpertCache, StreamConfig, run_streamed_forward_with_config};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -215,8 +215,20 @@ fn run() -> Result<(), String> {
                 .filter_map(|s| s.trim().parse().ok())
                 .collect();
             let prefetch = !has_flag(&args, "--no-prefetch");
+            let clean_per_layer = !has_flag(&args, "--no-clean-per-layer");
+            let expert_slots: usize = flag_value(&args, "--expert-cache-slots")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16);
             let ldict = LayerNamesDict::for_architecture(&arch);
-            let res = run_streamed_forward(&safe, &ldict, &tokens, layers, hidden, vocab, prefetch)?;
+            let cfg = StreamConfig {
+                prefetching: prefetch,
+                clean_memory_per_layer: clean_per_layer,
+                expert_cache_slots: expert_slots,
+            };
+            let mut cache = FixedSlotExpertCache::new(cfg.expert_cache_slots);
+            let res = run_streamed_forward_with_config(
+                &safe, &ldict, &tokens, layers, hidden, vocab, cfg, &mut cache,
+            )?;
             let mut m = BTreeMap::new();
             m.insert("next_token_id".to_string(), JsonValue::Number(res.next_token_id as f64));
             m.insert("profiler".to_string(), res.profiler.to_json());
@@ -265,6 +277,18 @@ fn run() -> Result<(), String> {
         }
         "bench" => {
             println!("{}", run_full_benchmark().to_json_pretty());
+            Ok(())
+        }
+        "verify-claims" => {
+            let report = run_reproducible_claim_verification()?;
+            let ok = report
+                .get("all_claims_verified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!("{}", report.to_json_pretty());
+            if !ok {
+                return Err("one or more reproducible claim verifications failed".to_string());
+            }
             Ok(())
         }
         "doctor" => {
@@ -366,20 +390,21 @@ USAGE:
 COMMANDS:
   plan         Compute 4GB GPU layer-streaming Roofline plan (--model, --compression, --simulate-vram-gb)
   detect       Detect Hugging Face config.json or architecture LayerNamesDict overrides
-  presets      List all 10 built-in Frontier Model Presets (Kimi K3 2.8T .. ChatGLM3 6B)
-  split        Split Safetensors checkpoint into per-layer shards (+ hardlink passthrough, PLE mmap, NF4/INT8)
+  presets      List all 13 built-in Frontier Model Presets (Kimi K3 2.8T, Gemma 4, PhiMoE .. ChatGLM3)
+  split        Split Safetensors checkpoint into per-layer shards (+ hardlink passthrough, PLE mmap, 2D-only NF4/INT8)
   inspect      Zero-payload header inspection of a .safetensors shard
   ngram-gather Direct file-seek gather from a persisted PLE .mmap table
-  infer        Run double-buffered layer-wise & per-expert streamed forward pass
+  infer        Run double-buffered layer-wise & Fixed-Slot MoE streamed forward (--expert-cache-slots, --no-clean-per-layer)
   lora-plan    Estimate Streamed LoRA + Chunked Linear Cross-Entropy VRAM budget
-  lora-data    Validate and count SFT training records (.jsonl / .json / .txt)
+  lora-data    Validate and count SFT training records (.jsonl / .json / .txt, PR #433 first-token safe)
   bench        Run live Pure-Rust hardware micro-benchmarks (NF4, INT8, MXFP4 GEMV, Chunked CE)
+  verify-claims Run SHA-256 attested reproducible verification harness (Upstream #295 & PR #405-#436)
   doctor       Hardware HAL, memory, backend, and Zero-PII self-check
   audit-pii    Run sHeriFF Zero-PII & secret scanner on repository
   dream        List Dream/Pearls/REA/RSI proposals, 2-Click apply, or compile Multi-IDE prompts
   snapshot     Create atomic NCSP v2.5 SHA-256 snapshot + rollback.sh
   serve        Start hardened 127.0.0.1 HTTP/OpenAI/MCP Server + AAA Cockpit UI (default :18794)
-  mcp          Start native JSON-RPC 2.0 MCP Server over stdio (12 tools)
+  mcp          Start native JSON-RPC 2.0 MCP Server over stdio (13 tools)
   version      Show SSOT version"
     );
 }

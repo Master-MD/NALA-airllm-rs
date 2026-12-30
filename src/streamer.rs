@@ -23,6 +23,9 @@ pub struct LayeredProfiler {
     pub peak_active_bytes: usize,
     pub layers_streamed: usize,
     pub experts_streamed: usize,
+    pub expert_cache_hits: usize,
+    pub expert_cache_misses: usize,
+    pub clean_memory_per_layer: bool,
 }
 
 impl LayeredProfiler {
@@ -46,6 +49,15 @@ impl LayeredProfiler {
             .unwrap_or(0)
     }
 
+    pub fn expert_cache_hit_rate(&self) -> f64 {
+        let total = self.expert_cache_hits + self.expert_cache_misses;
+        if total == 0 {
+            0.0
+        } else {
+            (self.expert_cache_hits as f64) / (total as f64)
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert(
@@ -60,6 +72,22 @@ impl LayeredProfiler {
             "experts_streamed".to_string(),
             JsonValue::Number(self.experts_streamed as f64),
         );
+        m.insert(
+            "expert_cache_hits".to_string(),
+            JsonValue::Number(self.expert_cache_hits as f64),
+        );
+        m.insert(
+            "expert_cache_misses".to_string(),
+            JsonValue::Number(self.expert_cache_misses as f64),
+        );
+        m.insert(
+            "expert_cache_hit_rate".to_string(),
+            JsonValue::Number((self.expert_cache_hit_rate() * 10000.0).round() / 10000.0),
+        );
+        m.insert(
+            "clean_memory_per_layer".to_string(),
+            JsonValue::Bool(self.clean_memory_per_layer),
+        );
         let mut stage_totals = BTreeMap::new();
         for (k, vals) in &self.timings_us {
             let sum: u64 = vals.iter().copied().sum();
@@ -67,6 +95,101 @@ impl LayeredProfiler {
         }
         m.insert("stage_totals_us".to_string(), JsonValue::Object(stage_totals));
         JsonValue::Object(m)
+    }
+}
+
+/// Upstream PR #350 + TheForum Round 3 Directive:
+/// Flat contiguous Fixed-Slot Hot-Expert Ring/Clock Cache (`O(1)` eviction, zero pointer-chasing)
+/// keeping the most frequently routed MoE experts resident without re-seeking NVMe shards.
+#[derive(Debug, Clone)]
+pub struct FixedSlotExpertCache {
+    capacity: usize,
+    hand: usize,
+    keys: Vec<Option<(usize, usize)>>, // (layer_idx, expert_idx)
+    referenced: Vec<bool>,
+    slots: Vec<BTreeMap<String, Vec<f32>>>,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+impl FixedSlotExpertCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            hand: 0,
+            keys: vec![None; capacity],
+            referenced: vec![false; capacity],
+            slots: vec![BTreeMap::new(); capacity],
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn get(&mut self, layer_idx: usize, expert_idx: usize) -> Option<&BTreeMap<String, Vec<f32>>> {
+        if self.capacity == 0 {
+            self.misses += 1;
+            return None;
+        }
+        let target = Some((layer_idx, expert_idx));
+        for i in 0..self.capacity {
+            if self.keys[i] == target {
+                self.referenced[i] = true;
+                self.hits += 1;
+                return Some(&self.slots[i]);
+            }
+        }
+        self.misses += 1;
+        None
+    }
+
+    pub fn insert(&mut self, layer_idx: usize, expert_idx: usize, weights: BTreeMap<String, Vec<f32>>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let target = Some((layer_idx, expert_idx));
+        for i in 0..self.capacity {
+            if self.keys[i] == target || self.keys[i].is_none() {
+                self.keys[i] = target;
+                self.referenced[i] = true;
+                self.slots[i] = weights;
+                return;
+            }
+        }
+        // Clock-hand ring eviction (O(1) amortized, zero linked-list allocations)
+        loop {
+            let idx = self.hand;
+            self.hand = (self.hand + 1) % self.capacity;
+            if !self.referenced[idx] {
+                self.keys[idx] = target;
+                self.referenced[idx] = true;
+                self.slots[idx] = weights;
+                return;
+            }
+            self.referenced[idx] = false;
+        }
+    }
+}
+
+/// Configurable streaming runtime options (Upstream PR #411 `clean_memory_per_layer` +
+/// PR #350 `expert_cache_slots`).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamConfig {
+    pub prefetching: bool,
+    pub clean_memory_per_layer: bool,
+    pub expert_cache_slots: usize,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            prefetching: true,
+            clean_memory_per_layer: true,
+            expert_cache_slots: 16,
+        }
     }
 }
 
@@ -278,8 +401,7 @@ pub struct StreamedForwardResult {
 }
 
 /// Execute a real, double-buffered, layer-by-layer forward pass over an AirLLM sharded
-/// `.safetensors` directory (supports dense layers, NF4/INT8 compressed shards, and
-/// per-expert MoE random-access streaming!).
+/// `.safetensors` directory (backwards-compatible wrapper around `run_streamed_forward_with_config`).
 pub fn run_streamed_forward(
     splitted_dir: &Path,
     layer_names: &LayerNamesDict,
@@ -289,7 +411,39 @@ pub fn run_streamed_forward(
     vocab_size: usize,
     prefetching: bool,
 ) -> Result<StreamedForwardResult, String> {
-    let mut profiler = LayeredProfiler::default();
+    let cfg = StreamConfig {
+        prefetching,
+        ..StreamConfig::default()
+    };
+    let mut cache = FixedSlotExpertCache::new(cfg.expert_cache_slots);
+    run_streamed_forward_with_config(
+        splitted_dir,
+        layer_names,
+        input_ids,
+        num_layers,
+        hidden_size,
+        vocab_size,
+        cfg,
+        &mut cache,
+    )
+}
+
+/// Full configurable layer-wise & fixed-slot per-expert streaming forward pass
+/// (Upstream PR #405 tied embeddings, PR #411 optional per-layer cleanup, PR #350 FixedSlotExpertCache).
+pub fn run_streamed_forward_with_config(
+    splitted_dir: &Path,
+    layer_names: &LayerNamesDict,
+    input_ids: &[usize],
+    num_layers: usize,
+    hidden_size: usize,
+    vocab_size: usize,
+    config: StreamConfig,
+    expert_cache: &mut FixedSlotExpertCache,
+) -> Result<StreamedForwardResult, String> {
+    let mut profiler = LayeredProfiler {
+        clean_memory_per_layer: config.clean_memory_per_layer,
+        ..LayeredProfiler::default()
+    };
     let seq_len = input_ids.len().max(1);
 
     // 1. Stream Embed layer
@@ -318,7 +472,9 @@ pub fn run_streamed_forward(
         }
     }
     profiler.layers_streamed += 1;
-    drop(embed_map); // Evict embed immediately!
+    if config.clean_memory_per_layer {
+        drop(embed_map); // Explicit immediate eviction!
+    }
 
     // 2. Double-buffered prefetch producer for decoder layers 0..num_layers
     let layer_paths: Vec<PathBuf> = (0..num_layers)
@@ -327,7 +483,7 @@ pub fn run_streamed_forward(
 
     let expert_prefix = layer_names.expert_prefix.clone();
 
-    if prefetching && !layer_paths.is_empty() {
+    if config.prefetching && !layer_paths.is_empty() {
         let (tx, rx) = mpsc::sync_channel::<Result<(usize, BTreeMap<String, RawTensor>, u64), String>>(1);
         let paths_bg = layer_paths.clone();
         let exp_pref_bg = expert_prefix.clone();
@@ -365,15 +521,17 @@ pub fn run_streamed_forward(
             apply_decoder_layer_weights(
                 &mut hidden,
                 &weights,
+                layer_idx,
                 &layer_paths[layer_idx],
                 expert_prefix.as_deref(),
                 seq_len,
                 hidden_size,
+                expert_cache,
                 &mut profiler,
             )?;
             profiler.record_us("compute", tc.elapsed().as_micros() as u64);
             profiler.layers_streamed += 1;
-            // weights dropped here -> instant VRAM/RAM eviction!
+            // weights dropped here -> instant deterministic Rust RAII eviction!
         }
         let _ = loader_handle.join();
     } else {
@@ -402,10 +560,12 @@ pub fn run_streamed_forward(
             apply_decoder_layer_weights(
                 &mut hidden,
                 &weights,
+                layer_idx,
                 &layer_paths[layer_idx],
                 expert_prefix.as_deref(),
                 seq_len,
                 hidden_size,
+                expert_cache,
                 &mut profiler,
             )?;
             profiler.record_us("compute", tc.elapsed().as_micros() as u64);
@@ -426,7 +586,7 @@ pub fn run_streamed_forward(
         profiler.layers_streamed += 1;
     }
 
-    // 4. Stream LM Head (or reuse embed when tied) and compute last-token logits
+    // 4. Stream LM Head (PR #405: cleanly reuse embed shard when embeddings are tied!)
     let lm_path = splitted_dir.join(format!("{}.safetensors", layer_names.lm_head));
     let head_path = if lm_path.exists() { lm_path } else { embed_path };
     let head_raw = load_safetensors_all(&head_path)?;
@@ -436,6 +596,8 @@ pub fn run_streamed_forward(
         .next()
         .ok_or_else(|| "lm_head shard has no tensors".to_string())?;
     profiler.layers_streamed += 1;
+    profiler.expert_cache_hits = expert_cache.hits;
+    profiler.expert_cache_misses = expert_cache.misses;
 
     let last_h = &hidden[(seq_len - 1) * hidden_size..seq_len * hidden_size];
     let eff_vocab = (head_w.len() / hidden_size).min(vocab_size);
@@ -453,13 +615,16 @@ pub fn run_streamed_forward(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_decoder_layer_weights(
     hidden: &mut Vec<f32>,
     weights: &BTreeMap<String, Vec<f32>>,
+    layer_idx: usize,
     shard_path: &Path,
     expert_prefix: Option<&str>,
     seq_len: usize,
     hidden_size: usize,
+    expert_cache: &mut FixedSlotExpertCache,
     profiler: &mut LayeredProfiler,
 ) -> Result<(), String> {
     let find_suffix = |suf: &str| -> Option<&Vec<f32>> {
@@ -552,8 +717,15 @@ fn apply_decoder_layer_weights(
             let mut moe_delta = vec![0.0f32; hidden.len()];
             for (exp_idx, weight) in selected {
                 if let Some(keys) = per_expert.get(&exp_idx) {
-                    let raw_exp = load_safetensors_subset(shard_path, keys)?;
-                    let exp_w = decompress_layer_map(raw_exp)?;
+                    let cached_hit = expert_cache.get(layer_idx, exp_idx).cloned();
+                    let exp_w = if let Some(hit) = cached_hit {
+                        hit
+                    } else {
+                        let raw_exp = load_safetensors_subset(shard_path, keys)?;
+                        let decoded = decompress_layer_map(raw_exp)?;
+                        expert_cache.insert(layer_idx, exp_idx, decoded.clone());
+                        decoded
+                    };
                     profiler.experts_streamed += 1;
                     if let Some(w_down) = exp_w.values().next() {
                         if w_down.len() == hidden_size * hidden_size {
@@ -691,5 +863,69 @@ mod tests {
         let y = gated_deltanet_step(&mut state, &k, &v, &q, 0.9, 0.5, dim);
         assert!(y.iter().all(|x| x.is_finite()));
         assert!(y.iter().any(|&x| x.abs() > 0.0));
+    }
+
+    #[test]
+    fn pr350_fixed_slot_expert_cache_and_pr405_tied_embeddings() {
+        // 1. Test flat FixedSlotExpertCache ring eviction & hit counting
+        let mut cache = FixedSlotExpertCache::new(2);
+        assert!(cache.get(0, 1).is_none());
+        let mut w1 = BTreeMap::new();
+        w1.insert("w".to_string(), vec![1.0f32; 4]);
+        cache.insert(0, 1, w1.clone());
+        cache.insert(0, 2, w1.clone());
+        assert!(cache.get(0, 1).is_some());
+        assert!(cache.get(0, 2).is_some());
+        assert_eq!(cache.hits, 2);
+        assert_eq!(cache.misses, 1);
+
+        // 2. Test PR #405 tied embeddings + PR #350 PhiMoE fixed-slot cache hit on second token pass
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nala_airllm_phimoe_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let h = 8usize;
+        let vocab = 16usize;
+        let mut tensors = BTreeMap::new();
+        // No lm_head.weight -> tests PR #405 tied-embedding fallback!
+        tensors.insert(
+            "model.embed_tokens.weight".to_string(),
+            RawTensor::from_f32(vec![vocab, h], &(0..vocab * h).map(|i| (i as f32 * 0.1).sin()).collect::<Vec<_>>()),
+        );
+        tensors.insert(
+            "model.layers.0.input_layernorm.weight".to_string(),
+            RawTensor::from_f32(vec![h], &vec![1.0f32; h]),
+        );
+        tensors.insert(
+            "model.layers.0.block_sparse_moe.gate.weight".to_string(),
+            RawTensor::from_f32(vec![4, h], &(0..4 * h).map(|i| (i as f32 * 0.2).cos()).collect::<Vec<_>>()),
+        );
+        for e in 0..4 {
+            tensors.insert(
+                format!("model.layers.0.block_sparse_moe.experts.{e}.w2.weight"),
+                RawTensor::from_f32(vec![h, h], &vec![0.05 * (e + 1) as f32; h * h]),
+            );
+        }
+        tensors.insert("model.norm.weight".to_string(), RawTensor::from_f32(vec![h], &vec![1.0; h]));
+        write_safetensors(&dir.join("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
+
+        let ldict = LayerNamesDict::for_architecture("PhiMoEForCausalLM");
+        let split = split_safetensors_checkpoint(&dir, None, &ldict, CompressionMode::None, false).unwrap();
+        let cfg = StreamConfig {
+            prefetching: true,
+            clean_memory_per_layer: false,
+            expert_cache_slots: 8,
+        };
+        let mut live_cache = FixedSlotExpertCache::new(cfg.expert_cache_slots);
+        let r1 = run_streamed_forward_with_config(&split.output_dir, &ldict, &[1, 3], 1, h, vocab, cfg, &mut live_cache).unwrap();
+        let r2 = run_streamed_forward_with_config(&split.output_dir, &ldict, &[1, 3], 1, h, vocab, cfg, &mut live_cache).unwrap();
+        assert_eq!(r1.next_token_id, r2.next_token_id);
+        assert!(r2.profiler.expert_cache_hits >= 2, "second pass should hit fixed-slot cache");
+        assert!(!r2.profiler.clean_memory_per_layer);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nala-airllm-rs"
-version = "4.0.0-nala.6.6.6"
+version = "4.1.0-nala.6.6.6"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Gavin Li (Upstream AirLLM)", "Master-MD / NALA Engineering (100% Native Pure Safe Rust Rewrite)"]
